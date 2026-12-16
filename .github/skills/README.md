@@ -4,8 +4,8 @@ Below the source for the skills *hard-coded* here:
 
 | Skill directory | Source                                                 | When copied |
 | :-------------- | :----------------------------------------------------- | :---------- |
-| `ponytail`      | https://github.com/DietrichGebert/ponytail/tree/v4.8.4 | 2026.07.27  |
-| `mattpocok`     | https://github.com/mattpocock/skills/tree/v1.1.0       | 2026.07.27  |
+| `ponytail`      | https://github.com/DietrichGebert/ponytail/tree/v5.4.0 | 2026.12.16  |
+| `mattpocok`     | https://github.com/mattpocock/skills/tree/v1.3.2       | 2026.12.16  |
 
 ## Flow
 

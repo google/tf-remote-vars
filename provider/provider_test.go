@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -23,6 +24,20 @@ var testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServe
 	"varlet": providerserver.NewProtocol6WithError(New("test")()),
 }
 
+type noopActuationManager struct{}
+
+func (noopActuationManager) StartActuation(ctx context.Context, ns string, uuid string, parents []string) error {
+	return nil
+}
+func (noopActuationManager) RecordActuationChange(ctx context.Context, ns string, varName string, changed bool, actUUID string) {
+}
+func (noopActuationManager) GetActiveActuationUUID(ns string) (string, bool) {
+	return "", false
+}
+func (noopActuationManager) GetStatuses(ctx context.Context, namespaces []string) (map[string]*pb.NamespaceStatusInfo, error) {
+	return nil, nil
+}
+
 func startTestServer(t *testing.T) (string, backend.Store) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "localhost:0")
@@ -41,7 +56,7 @@ func startTestServer(t *testing.T) (string, backend.Store) {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(backend.AuditInterceptor(store, clockwork.NewRealClock())),
 	)
-	server := backend.NewServer(store)
+	server := backend.NewServer(store, noopActuationManager{})
 	pb.RegisterVarletServiceServer(grpcServer, server)
 
 	go func() {

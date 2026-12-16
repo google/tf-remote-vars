@@ -15,7 +15,9 @@ func TestStatusTransitions(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	dispatcher := &FakeHookDispatcher{}
+	actManager := NewActuationManager(store, fakeClock, dispatcher)
+	server := NewServerWithClock(store, fakeClock, actManager)
 
 	// Test topology: A -> B
 	err := store.RegisterNamespace(ctx, &Namespace{Name: "A"})

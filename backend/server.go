@@ -1,17 +1,12 @@
 package backend
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
-	"net/http"
 	"net/url"
 	"path"
 	"slices"
-	"sync"
-	"time"
 
 	pb "github.com/google/varlet/proto/v1"
 	"github.com/google/uuid"
@@ -25,92 +20,36 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-var webhookClient = &http.Client{
-	Timeout: 5 * time.Second,
-}
 
-type NamespaceStatus string
 
-const (
-	StatusIdle                NamespaceStatus = "idle"
-	StatusActuating           NamespaceStatus = "actuating"
-	StatusSucceeded           NamespaceStatus = "succeeded"
-	StatusAffected            NamespaceStatus = "affected"
-	StatusPotentiallyAffected NamespaceStatus = "potentially-affected"
-)
 
-type activeActuation struct {
-	uuid      string
-	startTime time.Time
-}
-
-type debounceState struct {
-	timer            interface{ Stop() bool }
-	changedVariables map[string]bool
-	actuationUUIDs   map[string]bool
-}
 
 // Server implements the VarletService gRPC server.
 type Server struct {
 	pb.UnimplementedVarletServiceServer
-	store Store
-	clock clockwork.Clock
-
-	mu                  sync.Mutex
-	actuating           map[string]*activeActuation
-	succeeded           map[string]bool
-	debounceTimers      map[string]*debounceState
-	stopChan            chan struct{}
-	wg                  sync.WaitGroup
-	maxActuationAgeDays int
+	store            Store
+	clock            clockwork.Clock
+	actuationManager ActuationManager
 }
 
-func newServer(store Store, clock clockwork.Clock) *Server {
-	s := &Server{
-		store:               store,
-		clock:               clock,
-		actuating:           make(map[string]*activeActuation),
-		succeeded:           make(map[string]bool),
-		debounceTimers:      make(map[string]*debounceState),
-		stopChan:            make(chan struct{}),
-		maxActuationAgeDays: 3, // default
+func newServer(store Store, clock clockwork.Clock, actuationManager ActuationManager) *Server {
+	return &Server{
+		store:            store,
+		clock:            clock,
+		actuationManager: actuationManager,
 	}
-	s.wg.Add(2)
-	go s.webhookWorker()
-	go s.completionHookWorker()
-	return s
 }
 
 // NewServer creates a new Server with a real clock.
-func NewServer(store Store) *Server {
-	return newServer(store, clockwork.NewRealClock())
+func NewServer(store Store, actuationManager ActuationManager) *Server {
+	return newServer(store, clockwork.NewRealClock(), actuationManager)
 }
 
 // NewServerWithClock creates a new Server with a custom clock.
-func NewServerWithClock(store Store, clock clockwork.Clock) *Server {
-	return newServer(store, clock)
+func NewServerWithClock(store Store, clock clockwork.Clock, actuationManager ActuationManager) *Server {
+	return newServer(store, clock, actuationManager)
 }
 
-// SetMaxActuationAgeDays configures the TTL for organic cascades.
-func (s *Server) SetMaxActuationAgeDays(days int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.maxActuationAgeDays = days
-}
-
-func (s *Server) maxActuationAge() time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return time.Duration(s.maxActuationAgeDays) * 24 * time.Hour
-}
-
-
-
-// Stop stops the background workers.
-func (s *Server) Stop() {
-	close(s.stopChan)
-	s.wg.Wait()
-}
 
 // RegisterNamespace registers a new namespace.
 func (s *Server) RegisterNamespace(ctx context.Context, req *pb.RegisterNamespaceRequest) (*pb.RegisterNamespaceResponse, error) {
@@ -145,17 +84,8 @@ func (s *Server) RegisterNamespace(ctx context.Context, req *pb.RegisterNamespac
 	}
 
 	uuidStr := uuid.New().String()
-	s.markActuating(ns.Name, uuidStr)
-
-	act := &Actuation{
-		UUID:      uuidStr,
-		Namespace: ns.Name,
-		Source:    "organic",
-		Status:    ActuationStatusActuating,
-		CreatedAt: s.clock.Now(),
-	}
-	if err := s.store.CreateActuation(ctx, act, nil); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to record actuation: %v", err)
+	if err := s.actuationManager.StartActuation(ctx, ns.Name, uuidStr, nil); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to start actuation: %v", err)
 	}
 
 	return &pb.RegisterNamespaceResponse{
@@ -174,17 +104,8 @@ func (s *Server) StartActuation(ctx context.Context, req *pb.StartActuationReque
 		uuidStr = uuid.New().String()
 	}
 
-	s.markActuating(ns, uuidStr)
-
-	act := &Actuation{
-		UUID:      uuidStr,
-		Namespace: ns,
-		Source:    "organic",
-		Status:    ActuationStatusActuating,
-		CreatedAt: s.clock.Now(),
-	}
-	if err := s.store.CreateActuation(ctx, act, req.GetParentActuationUuids()); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to record actuation: %v", err)
+	if err := s.actuationManager.StartActuation(ctx, ns, uuidStr, req.GetParentActuationUuids()); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to start actuation: %v", err)
 	}
 
 	return &pb.StartActuationResponse{}, nil
@@ -349,11 +270,9 @@ func (s *Server) PutVariable(ctx context.Context, req *pb.PutVariableRequest) (*
 	// Get actuation UUID
 	actUUID := req.GetActuationUuid()
 	if actUUID == "" {
-		s.mu.Lock()
-		if active, ok := s.actuating[nsName]; ok {
-			actUUID = active.uuid
+		if activeUUID, ok := s.actuationManager.GetActiveActuationUUID(nsName); ok {
+			actUUID = activeUUID
 		}
-		s.mu.Unlock()
 	}
 
 	if shouldWrite {
@@ -369,7 +288,7 @@ func (s *Server) PutVariable(ctx context.Context, req *pb.PutVariableRequest) (*
 			return nil, status.Errorf(codes.Internal, "failed to store variable: %v", err)
 		}
 
-		s.debounceSucceeded(v.Namespace, v.Name, true, actUUID)
+		s.actuationManager.RecordActuationChange(ctx, v.Namespace, v.Name, true, actUUID)
 
 		// Enforce retention policy
 		ns, err := s.store.GetNamespace(ctx, nsName)
@@ -384,7 +303,7 @@ func (s *Server) PutVariable(ctx context.Context, req *pb.PutVariableRequest) (*
 			}
 		}
 	} else {
-		s.debounceSucceeded(nsName, "", false, actUUID)
+		s.actuationManager.RecordActuationChange(ctx, nsName, "", false, actUUID)
 	}
 
 	return &pb.PutVariableResponse{}, nil
@@ -616,8 +535,6 @@ func (s *Server) checkAccess(ctx context.Context, consumerNS, sourceNS string) e
 		return status.Errorf(codes.Internal, "failed to get source namespace: %v", err)
 	}
 
-
-
 	for _, pattern := range ns.AllowedConsumers {
 		if pattern == "*" {
 			return nil
@@ -657,9 +574,9 @@ func (s *Server) GetDependencyGraph(ctx context.Context, req *pb.GetDependencyGr
 				VariableName:     d.Variable,
 			}
 		}
-		statuses, err := s.calculateStatuses(ctx, allNS)
+		statuses, err := s.actuationManager.GetStatuses(ctx, allNS)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to calculate statuses: %v", err)
+			return nil, status.Errorf(codes.Internal, "failed to get statuses: %v", err)
 		}
 		return &pb.GetDependencyGraphResponse{
 			Namespaces: allNS,
@@ -749,9 +666,9 @@ func (s *Server) GetDependencyGraph(ctx context.Context, req *pb.GetDependencyGr
 		}
 	}
 
-	statuses, err := s.calculateStatuses(ctx, respNS)
+	statuses, err := s.actuationManager.GetStatuses(ctx, respNS)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to calculate statuses: %v", err)
+		return nil, status.Errorf(codes.Internal, "failed to get statuses: %v", err)
 	}
 
 	return &pb.GetDependencyGraphResponse{
@@ -761,164 +678,7 @@ func (s *Server) GetDependencyGraph(ctx context.Context, req *pb.GetDependencyGr
 	}, nil
 }
 
-func (s *Server) propagateChange(ctx context.Context, sourceNS, varName string) {
-	consumers, err := s.store.GetConsumers(ctx, sourceNS, varName)
-	if err != nil {
-		log.Printf("[ERROR] failed to get consumers for %s/%s: %v", sourceNS, varName, err)
-		return
-	}
 
-	// Retrieve the latest variable version to find the parent actuation UUID
-	latest, err := s.store.GetLatestVariable(ctx, sourceNS, varName)
-	if err != nil {
-		log.Printf("[ERROR] failed to get latest variable %s/%s to find parent actuation: %v", sourceNS, varName, err)
-		return
-	}
-	parentUUID := latest.ActuationUUID
-
-	for _, consumerNS := range consumers {
-		ns, err := s.store.GetNamespace(ctx, consumerNS)
-		if err != nil {
-			log.Printf("[ERROR] failed to get namespace %s for webhook: %v", consumerNS, err)
-			continue
-		}
-		if ns.RunWebhookURL == "" {
-			continue
-		}
-
-		// Queue the webhook with sliding window and max change count rules
-		triggerUUID := uuid.New().String()
-		now := s.clock.Now()
-		err = s.store.QueueWebhook(ctx, consumerNS, ns.WebhookDelayMinutes, ns.DedupDelayMinutes, triggerUUID, parentUUID, now)
-		if err != nil {
-			log.Printf("[ERROR] failed to queue webhook for %s: %v", consumerNS, err)
-		}
-	}
-}
-
-func (s *Server) webhookWorker() {
-	defer s.wg.Done()
-	ticker := s.clock.NewTicker(2 * time.Second) // poll queue every 2 seconds
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-s.stopChan:
-			return
-		case <-ticker.Chan():
-			s.processPendingWebhooks(context.Background())
-		}
-	}
-}
-
-func (s *Server) processPendingWebhooks(ctx context.Context) {
-	now := s.clock.Now()
-	infos, err := s.store.GetPendingWebhooksToFire(ctx, now)
-	if err != nil {
-		log.Printf("[ERROR] failed to get pending webhooks: %v", err)
-		return
-	}
-
-	for _, info := range infos {
-		parents, err := s.store.GetPendingWebhookParents(ctx, info.TriggerUUID)
-		if err != nil {
-			log.Printf("[ERROR] failed to get parents for trigger %s: %v", info.TriggerUUID, err)
-			continue
-		}
-
-		ns, err := s.store.GetNamespace(ctx, info.ConsumerNamespace)
-		if err != nil {
-			log.Printf("[ERROR] failed to get namespace %s for webhook: %v", info.ConsumerNamespace, err)
-			continue
-		}
-
-		s.promoteTriggerToActuation(ctx, info.TriggerUUID, info.ConsumerNamespace, parents)
-
-		if err := s.store.RemovePendingWebhook(ctx, info.ConsumerNamespace); err != nil {
-			log.Printf("[ERROR] failed to remove pending webhook for %s: %v", info.ConsumerNamespace, err)
-			continue
-		}
-
-		if ns.RunWebhookURL == "" {
-			continue
-		}
-
-		auditDetails, _ := json.Marshal(map[string]any{
-			"trigger_uuid": info.TriggerUUID,
-			"parent_uuids": parents,
-		})
-		s.writeAudit(ctx, "WebhookTriggered", info.ConsumerNamespace, string(auditDetails))
-
-		go s.sendWebhook(ctx, ns.RunWebhookURL, info.ConsumerNamespace, info.TriggerUUID)
-	}
-}
-
-func (s *Server) promoteTriggerToActuation(ctx context.Context, triggerUUID, namespace string, parents []string) {
-	log.Printf("[DEBUG] promoteTriggerToActuation: promote trigger %s for ns %s, parents: %v", triggerUUID, namespace, parents)
-	act := &Actuation{
-		UUID:      triggerUUID,
-		Namespace: namespace,
-		Source:    "webhook",
-		Status:    ActuationStatusTriggered,
-		CreatedAt: s.clock.Now(),
-	}
-	if err := s.store.CreateActuation(ctx, act, parents); err != nil {
-		log.Printf("[ERROR] failed to promote trigger to actuation: %v", err)
-	}
-}
-
-func (s *Server) sendWebhook(ctx context.Context, url, consumerNS, triggerUUID string) {
-	payload := struct {
-		ConsumerNamespace string `json:"consumer_namespace"`
-		ActuationUUID     string `json:"actuation_uuid"`
-	}{
-		ConsumerNamespace: consumerNS,
-		ActuationUUID:     triggerUUID,
-	}
-
-	body, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("[ERROR] failed to marshal webhook payload: %v", err)
-		return
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
-	if err != nil {
-		log.Printf("[ERROR] failed to create webhook request: %v", err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := webhookClient.Do(req)
-	if err != nil {
-		log.Printf("[ERROR] webhook call to %s failed: %v", url, err)
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Printf("[WARNING] webhook call to %s returned status %d", url, resp.StatusCode)
-	}
-}
-
-func (s *Server) writeAudit(ctx context.Context, action, target, details string) {
-	actor := "system"
-	if md, ok := metadata.FromIncomingContext(ctx); ok {
-		if actors := md.Get("x-actor"); len(actors) > 0 {
-			actor = actors[0]
-		}
-	}
-	auditLog := &AuditLog{
-		Timestamp: s.clock.Now(),
-		Actor:     actor,
-		Action:    action,
-		Target:    target,
-		Details:   details,
-	}
-	if err := s.store.WriteAuditLog(ctx, auditLog); err != nil {
-		log.Printf("[ERROR] failed to write audit log: %v", err)
-	}
-}
 
 // AuditInterceptor returns a gRPC unary server interceptor that logs state-changing operations to the store.
 func AuditInterceptor(store Store, clock clockwork.Clock) grpc.UnaryServerInterceptor {
@@ -1000,395 +760,11 @@ func AuditInterceptor(store Store, clock clockwork.Clock) grpc.UnaryServerInterc
 	}
 }
 
-func (s *Server) markActuating(ns string, uuid string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.actuating[ns] = &activeActuation{
-		uuid:      uuid,
-		startTime: s.clock.Now(),
-	}
-	delete(s.succeeded, ns)
-}
+// Stop is a no-op.
+func (s *Server) Stop() {}
 
-func (s *Server) debounceSucceeded(ns string, varName string, changed bool, actUUID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
-	var state *debounceState
-	if existing, ok := s.debounceTimers[ns]; ok {
-		existing.timer.Stop()
-		state = existing
-	} else {
-		state = &debounceState{
-			changedVariables: make(map[string]bool),
-			actuationUUIDs:   make(map[string]bool),
-		}
-	}
 
-	if changed && varName != "" {
-		state.changedVariables[varName] = true
-	}
-	if actUUID != "" {
-		state.actuationUUIDs[actUUID] = true
-	}
 
-	timer := s.clock.AfterFunc(2*time.Second, func() {
-		s.mu.Lock()
-		active, ok := s.actuating[ns]
-		var currentActUUID string
-		if ok {
-			currentActUUID = active.uuid
-			delete(s.actuating, ns)
-		}
-		s.succeeded[ns] = true
-		
-		varsToPropagate := make([]string, 0, len(state.changedVariables))
-		for v := range state.changedVariables {
-			varsToPropagate = append(varsToPropagate, v)
-		}
-
-		causalUUIDs := make([]string, 0, len(state.actuationUUIDs))
-		for u := range state.actuationUUIDs {
-			causalUUIDs = append(causalUUIDs, u)
-		}
-		if currentActUUID != "" && !slices.Contains(causalUUIDs, currentActUUID) {
-			causalUUIDs = append(causalUUIDs, currentActUUID)
-		}
-		
-		delete(s.debounceTimers, ns)
-		s.mu.Unlock()
-
-		if currentActUUID != "" {
-			if err := s.store.UpdateActuationStatus(context.Background(), currentActUUID, ActuationStatusCompleted); err != nil {
-				log.Printf("[WARNING] failed to update actuation %s status to completed: %v", currentActUUID, err)
-			}
-		}
-
-		if len(varsToPropagate) > 0 {
-			if err := s.propagateAffected(context.Background(), ns, causalUUIDs); err != nil {
-				log.Printf("[WARNING] failed to propagate affected state from %s: %v", ns, err)
-			}
-			
-			for _, vName := range varsToPropagate {
-				hasCons, err := s.store.HasConsumers(context.Background(), ns, vName)
-				if err == nil && hasCons {
-					go s.propagateChange(context.Background(), ns, vName)
-				}
-			}
-		}
-	})
-	state.timer = timer
-	s.debounceTimers[ns] = state
-}
-
-func (s *Server) propagateAffected(ctx context.Context, sourceNS string, causalUUIDs []string) error {
-	allDeps, err := s.store.GetAllDependencies(ctx)
-	if err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, d := range allDeps {
-		if d.Source == sourceNS {
-			delete(s.succeeded, d.Consumer)
-
-			if err := s.store.RecordAffectedNamespace(ctx, d.Consumer, causalUUIDs); err != nil {
-				log.Printf("[WARNING] failed to record affected namespace: %v", err)
-			}
-		}
-	}
-
-	return nil
-}
-
-func (s *Server) hasActuatingAncestor(ns string, actuating map[string]*activeActuation, upstream map[string][]string) bool {
-	queue := []string{ns}
-	visited := make(map[string]bool)
-	visited[ns] = true
-
-	first := true
-
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-
-		if !first {
-			if _, ok := actuating[curr]; ok {
-				return true
-			}
-		}
-		first = false
-
-		for _, parent := range upstream[curr] {
-			if !visited[parent] {
-				visited[parent] = true
-				queue = append(queue, parent)
-			}
-		}
-	}
-
-	return false
-}
-
-func (s *Server) handleTimeouts(ctx context.Context) {
-	s.mu.Lock()
-	candidates := make(map[string]time.Time)
-	for k, v := range s.actuating {
-		candidates[k] = v.startTime
-	}
-	s.mu.Unlock()
-
-	now := s.clock.Now()
-	shortTimeout := 45 * time.Second
-	longTimeout := 5 * time.Minute
-
-	var toSucceed []string
-	for ns, startTime := range candidates {
-		elapsed := now.Sub(startTime)
-		if elapsed > shortTimeout {
-			hasVars, err := s.store.HasVariables(ctx, ns)
-			if err != nil {
-				log.Printf("[WARNING] failed to check if namespace %s has variables: %v", ns, err)
-				continue
-			}
-			if !hasVars {
-				toSucceed = append(toSucceed, ns)
-			} else if elapsed > longTimeout {
-				log.Printf("[INFO] Actuation for namespace %s (with outputs) timed out after long duration, marking as succeeded", ns)
-				toSucceed = append(toSucceed, ns)
-			}
-		}
-	}
-
-	var uuidsToComplete []string
-	if len(toSucceed) > 0 {
-		s.mu.Lock()
-		for _, ns := range toSucceed {
-			if act, ok := s.actuating[ns]; ok {
-				log.Printf("[INFO] Marking namespace %s as succeeded due to timeout", ns)
-				uuidsToComplete = append(uuidsToComplete, act.uuid)
-				delete(s.actuating, ns)
-				s.succeeded[ns] = true
-			}
-		}
-		s.mu.Unlock()
-	}
-
-	for _, u := range uuidsToComplete {
-		if err := s.store.UpdateActuationStatus(ctx, u, ActuationStatusCompleted); err != nil {
-			log.Printf("[WARNING] failed to update database status for timed out actuation %s: %v", u, err)
-		}
-	}
-}
-
-func (s *Server) calculateStatuses(ctx context.Context, namespaces []string) (map[string]*pb.NamespaceStatusInfo, error) {
-	s.handleTimeouts(ctx)
-
-	allDeps, err := s.store.GetAllDependencies(ctx)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to get dependencies for status calculation: %v", err)
-	}
-
-	upstream := make(map[string][]string)
-	for _, d := range allDeps {
-		upstream[d.Consumer] = append(upstream[d.Consumer], d.Source)
-	}
-
-	s.mu.Lock()
-	actuatingCopy := make(map[string]*activeActuation)
-	for k, v := range s.actuating {
-		actuatingCopy[k] = &activeActuation{uuid: v.uuid, startTime: v.startTime}
-	}
-	succeededCopy := make(map[string]bool)
-	for k, v := range s.succeeded {
-		succeededCopy[k] = v
-	}
-	s.mu.Unlock()
-
-	statuses := make(map[string]*pb.NamespaceStatusInfo)
-	for _, ns := range namespaces {
-		causalUUIDs, err := s.store.GetCausalActuationUUIDs(ctx, ns)
-		if err != nil {
-			log.Printf("[WARNING] failed to get causal UUIDs for %s: %v", ns, err)
-		}
-
-		var lastActUUID string
-		var lastActTime int64
-		lastAct, err := s.store.GetLastActuation(ctx, ns)
-		if err == nil {
-			lastActUUID = lastAct.UUID
-			lastActTime = lastAct.CreatedAt.Unix()
-		} else if !errors.Is(err, ErrNotFound) {
-			log.Printf("[WARNING] failed to get last actuation for %s: %v", ns, err)
-		}
-
-		statusStr := string(StatusIdle)
-		var activeUUID string
-		var activeStartTime int64
-
-		if active, ok := actuatingCopy[ns]; ok {
-			statusStr = string(StatusActuating)
-			activeUUID = active.uuid
-			activeStartTime = active.startTime.Unix()
-		} else if len(causalUUIDs) > 0 {
-			statusStr = string(StatusAffected)
-		} else {
-			if s.hasActuatingAncestor(ns, actuatingCopy, upstream) {
-				statusStr = string(StatusPotentiallyAffected)
-			} else if succeededCopy[ns] {
-				statusStr = string(StatusSucceeded)
-			}
-		}
-
-		statuses[ns] = &pb.NamespaceStatusInfo{
-			Status:                   statusStr,
-			CausalActuationUuids:     causalUUIDs,
-			ActiveActuationUuid:      activeUUID,
-			LastActuationUuid:        lastActUUID,
-			ActiveActuationStartTime: activeStartTime,
-			LastActuationTime:        lastActTime,
-		}
-	}
-	return statuses, nil
-}
-
-type CompletedActuation struct {
-	UUID   string          `json:"uuid"`
-	Status ActuationStatus `json:"status"`
-}
-
-type CompletionWebhookPayload struct {
-	CompletedActuations []CompletedActuation `json:"completed_actuations"`
-}
-
-func (s *Server) completionHookWorker() {
-	defer s.wg.Done()
-	ticker := s.clock.NewTicker(5 * time.Second) // poll completions every 5 seconds
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-s.stopChan:
-			return
-		case <-ticker.Chan():
-			s.processCompletionHooks(context.Background())
-		}
-	}
-}
-
-func (s *Server) processCompletionHooks(ctx context.Context) {
-	roots, err := s.store.GetUnnotifiedRootActuations(ctx)
-	if err != nil {
-		log.Printf("[ERROR] failed to get unnotified root actuations: %v", err)
-		return
-	}
-
-	if len(roots) == 0 {
-		return
-	}
-
-	hookURLs, err := s.store.ListCompletionHooks(ctx)
-	if err != nil {
-		log.Printf("[ERROR] failed to list completion hooks: %v", err)
-		return
-	}
-	if len(hookURLs) == 0 {
-		// No hooks registered, but we still need to transition stale root runs to 'stale' status in the DB
-		// so they don't stay 'active' forever.
-		s.transitionStaleRootActuations(ctx, roots)
-		return
-	}
-
-	now := s.clock.Now()
-	maxAge := s.maxActuationAge()
-
-	var completed []CompletedActuation
-
-	for _, r := range roots {
-		age := now.Sub(r.CreatedAt)
-		var status ActuationStatus
-		if age > maxAge {
-			status = ActuationStatusStale
-		} else {
-			isComplete, err := s.store.IsCascadeComplete(ctx, r.UUID)
-			if err != nil {
-				log.Printf("[WARNING] failed to check cascade completion for %s: %v", r.UUID, err)
-				continue
-			}
-			if isComplete {
-				status = ActuationStatusCompleted
-			}
-		}
-
-		if status != "" {
-			if err := s.store.UpdateActuationStatus(ctx, r.UUID, status); err != nil {
-				log.Printf("[WARNING] failed to update database status for root actuation %s to %s: %v", r.UUID, status, err)
-				continue
-			}
-			completed = append(completed, CompletedActuation{UUID: r.UUID, Status: status})
-		}
-	}
-
-	if len(completed) == 0 {
-		return
-	}
-
-	payload := CompletionWebhookPayload{CompletedActuations: completed}
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("[ERROR] failed to marshal completion hook payload: %v", err)
-		return
-	}
-
-	success := true
-	for _, hookURL := range hookURLs {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, hookURL, bytes.NewBuffer(payloadBytes))
-		if err != nil {
-			log.Printf("[WARNING] failed to create HTTP request for hook %s: %v", hookURL, err)
-			success = false
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := webhookClient.Do(req)
-		if err != nil {
-			log.Printf("[WARNING] failed to dispatch completion hook to %s: %v", hookURL, err)
-			success = false
-			continue
-		}
-		resp.Body.Close()
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			log.Printf("[WARNING] completion hook to %s returned status %d", hookURL, resp.StatusCode)
-			success = false
-		}
-	}
-
-	if success {
-		// Mark all notified root runs as notified in DB
-		for _, item := range completed {
-			if err := s.store.SetActuationNotified(ctx, item.UUID, item.Status); err != nil {
-				log.Printf("[ERROR] failed to mark actuation %s as notified: %v", item.UUID, err)
-			}
-		}
-	}
-}
-
-func (s *Server) transitionStaleRootActuations(ctx context.Context, roots []*Actuation) {
-	now := s.clock.Now()
-	maxAge := s.maxActuationAge()
-
-	for _, r := range roots {
-		age := now.Sub(r.CreatedAt)
-		if age > maxAge {
-			log.Printf("[INFO] Transitioning stale unnotified root actuation %s to 'stale' status", r.UUID)
-			if err := s.store.SetActuationNotified(ctx, r.UUID, ActuationStatusStale); err != nil {
-				log.Printf("[ERROR] failed to update stale actuation status: %v", r.UUID)
-			}
-		}
-	}
-}
 
 

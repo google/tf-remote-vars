@@ -33,11 +33,20 @@ func newTestStore(t *testing.T) Store {
 	return store
 }
 
+func newTestServer(store Store) *Server {
+	return NewServer(store, NewFakeActuationManager())
+}
+
+func newTestServerWithClock(store Store, clock clockwork.Clock) *Server {
+	return NewServerWithClock(store, clock, NewFakeActuationManager())
+}
+
+
 func TestRegisterNamespaceSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	req := &pb.RegisterNamespaceRequest{
@@ -68,7 +77,7 @@ func TestRegisterNamespaceError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 		req := &pb.RegisterNamespaceRequest{
@@ -91,7 +100,7 @@ func TestRegisterNamespaceError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 		req := &pb.RegisterNamespaceRequest{
@@ -122,7 +131,7 @@ func TestRegisterNamespaceError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 		req := &pb.RegisterNamespaceRequest{
@@ -147,7 +156,7 @@ func TestGetNamespaceSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	// Pre-register
@@ -175,7 +184,7 @@ func TestGetNamespaceError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 		req := &pb.GetNamespaceRequest{
@@ -198,7 +207,7 @@ func TestGetNamespaceError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 		req := &pb.GetNamespaceRequest{
@@ -222,7 +231,7 @@ func TestPutVariableSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	err := store.RegisterNamespace(ctx, &Namespace{Name: "ns1"})
@@ -321,7 +330,7 @@ func TestPutVariableError(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 	val, err := structpb.NewValue("val")
 	if err != nil {
@@ -401,7 +410,7 @@ func TestDeleteVariableSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	err := store.RegisterNamespace(ctx, &Namespace{Name: "ns1"})
@@ -464,7 +473,7 @@ func TestDeleteVariableError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 		req := &pb.DeleteVariableRequest{
 			Namespace: "",
@@ -484,7 +493,7 @@ func TestDeleteVariableError(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		store := newTestStore(t)
-		server := NewServer(store)
+		server := newTestServer(store)
 	t.Cleanup(server.Stop)
 		req := &pb.DeleteVariableRequest{
 			Namespace: "ns",
@@ -505,7 +514,7 @@ func TestRegisterConsumerSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	if err := store.RegisterNamespace(ctx, &Namespace{Name: "source-ns"}); err != nil {
@@ -566,7 +575,7 @@ func TestRegisterConsumerCycleDetection(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	for _, ns := range []string{"A", "B", "C"} {
@@ -643,7 +652,7 @@ func TestGetVariableValueSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	if err := store.RegisterNamespace(ctx, &Namespace{Name: "ns1"}); err != nil {
@@ -704,7 +713,7 @@ func TestGetVariableValueNotRegistered(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	if err := store.RegisterNamespace(ctx, &Namespace{Name: "ns1"}); err != nil {
@@ -745,7 +754,7 @@ func TestDeregisterConsumerSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	if err := store.RegisterNamespace(ctx, &Namespace{Name: "ns1"}); err != nil {
@@ -805,7 +814,7 @@ func TestDeleteVariableBlocked(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	if err := store.RegisterNamespace(ctx, &Namespace{Name: "ns1"}); err != nil {
@@ -873,7 +882,7 @@ func TestNamespacePolicyAndWebhook(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	// Register with policy and webhook
@@ -913,7 +922,7 @@ func TestSetNamespacePolicyAndAccessControl(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	// Register source and consumers
@@ -1003,7 +1012,7 @@ func TestRetentionPolicyPruning(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	server := newTestServerWithClock(store, fakeClock)
 	t.Cleanup(server.Stop)
 
 	// Register with min=2, age=10 days
@@ -1109,7 +1118,7 @@ func TestGetDependencyGraph(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	// Set up graph: A -> B -> C, D (isolated)
@@ -1384,7 +1393,9 @@ func TestAffectedNamespacePersistence(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	dispatcher := &FakeHookDispatcher{}
+	actManager := NewActuationManager(store, fakeClock, dispatcher)
+	server := NewServerWithClock(store, fakeClock, actManager)
 	t.Cleanup(server.Stop)
 
 	// A -> B
@@ -1488,7 +1499,7 @@ func TestGetActuationTrace(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	server := newTestServerWithClock(store, fakeClock)
 	t.Cleanup(server.Stop)
 
 	// Topology: A -> B -> C
@@ -1590,7 +1601,11 @@ func TestWebhookPropagation(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	dispatcher := NewHookDispatcher(store, clockwork.NewRealClock(), http.DefaultClient, 3)
+	dispatcher.Start()
+	t.Cleanup(dispatcher.Stop)
+	actManager := NewActuationManager(store, clockwork.NewRealClock(), dispatcher)
+	server := NewServer(store, actManager)
 	t.Cleanup(server.Stop)
 
 	received := make(chan struct {
@@ -1737,7 +1752,7 @@ func TestAuditInterceptor(t *testing.T) {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(AuditInterceptor(store, clock)),
 	)
-	server := NewServerWithClock(store, clock)
+	server := newTestServerWithClock(store, clock)
 	t.Cleanup(server.Stop)
 	pb.RegisterVarletServiceServer(grpcServer, server)
 
@@ -1841,7 +1856,11 @@ func TestWebhookDelayPropagation(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	dispatcher := NewHookDispatcher(store, fakeClock, http.DefaultClient, 3)
+	dispatcher.Start()
+	t.Cleanup(dispatcher.Stop)
+	actManager := NewActuationManager(store, fakeClock, dispatcher)
+	server := NewServerWithClock(store, fakeClock, actManager)
 	t.Cleanup(server.Stop)
 
 	received := make(chan struct {
@@ -1962,7 +1981,11 @@ func TestWebhookDeduplicationAndMaxChanges(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	dispatcher := NewHookDispatcher(store, fakeClock, http.DefaultClient, 3)
+	dispatcher.Start()
+	t.Cleanup(dispatcher.Stop)
+	actManager := NewActuationManager(store, fakeClock, dispatcher)
+	server := NewServerWithClock(store, fakeClock, actManager)
 	t.Cleanup(server.Stop)
 
 	received := make(chan struct {
@@ -2150,7 +2173,7 @@ func TestCompletionHookRegistry(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	// List hooks initially empty
@@ -2215,7 +2238,7 @@ func TestCompletionHookRegistryError(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store := newTestStore(t)
-	server := NewServer(store)
+	server := newTestServer(store)
 	t.Cleanup(server.Stop)
 
 	// Try registering invalid URL
@@ -2237,11 +2260,12 @@ func TestCompletionHookCascadeNotification(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	dispatcher := NewHookDispatcher(store, fakeClock, http.DefaultClient, 1)
+	dispatcher.Start()
+	t.Cleanup(dispatcher.Stop)
+	actManager := NewActuationManager(store, fakeClock, dispatcher)
+	server := NewServerWithClock(store, fakeClock, actManager)
 	t.Cleanup(server.Stop)
-
-	// Set short max age for stale test (1 day)
-	server.SetMaxActuationAgeDays(1)
 
 	// Setup a mock callback HTTP server
 	received := make(chan []completionHookEvent, 10)
@@ -2410,11 +2434,12 @@ func TestCompletionHookStaleNotification(t *testing.T) {
 	ctx := t.Context()
 	store := newTestStore(t)
 	fakeClock := clockwork.NewFakeClock()
-	server := NewServerWithClock(store, fakeClock)
+	dispatcher := NewHookDispatcher(store, fakeClock, http.DefaultClient, 1)
+	dispatcher.Start()
+	t.Cleanup(dispatcher.Stop)
+	actManager := NewActuationManager(store, fakeClock, dispatcher)
+	server := NewServerWithClock(store, fakeClock, actManager)
 	t.Cleanup(server.Stop)
-
-	// Set short max age (1 day)
-	server.SetMaxActuationAgeDays(1)
 
 	received := make(chan []completionHookEvent, 10)
 	testServer := startMockCompletionHookServer(t, received)

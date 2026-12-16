@@ -36,9 +36,16 @@ func main() {
 	}
 	defer store.Close()
 
+	// Initialize dispatcher
+	dispatcher := backend.NewHookDispatcher(store, clockwork.NewRealClock(), http.DefaultClient, *maxActuationAgeDays)
+	dispatcher.Start()
+	defer dispatcher.Stop()
+
+	// Initialize actuation manager
+	actuationManager := backend.NewActuationManager(store, clockwork.NewRealClock(), dispatcher)
+
 	// Initialize server logic
-	serverLogic := backend.NewServer(store)
-	serverLogic.SetMaxActuationAgeDays(*maxActuationAgeDays)
+	serverLogic := backend.NewServer(store, actuationManager)
 
 	// Start gRPC server
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *grpcPort))
