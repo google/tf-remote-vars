@@ -1,7 +1,13 @@
 {
   "entries": [
     {
-      "path": ".github/skills"
+      "path": ".github/skills/ponytail"
+    },
+    {
+      "path": ".github/skills/mattpocock/engineering"
+    },
+    {
+      "path": ".github/skills/mattpocock/productivity"
     }
   ]
 }
